@@ -1,0 +1,271 @@
+#!/usr/bin/python3
+"""claude-restore: snapshot running Claude Code sessions and reopen them later.
+
+Claude Code writes ~/.claude/sessions/<pid>.json for every live CLI process,
+which maps the pid to its exact sessionId and cwd. `save` records those (after
+confirming the pid is really the same process), and `restore` reopens each one
+in a new Ghostty window with `claude --resume <id>` in its original directory.
+
+Stdlib only, Python 3.9+ (runs on macOS's /usr/bin/python3).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SESSIONS_DIR = Path(os.environ.get("CLAUDE_SESSIONS_DIR", Path.home() / ".claude" / "sessions"))
+STATE_DIR = Path(os.environ.get("CLAUDE_RESTORE_DIR", Path.home() / ".claude-restore"))
+SNAPSHOT = STATE_DIR / "snapshot.json"
+HISTORY_DIR = STATE_DIR / "history"
+HISTORY_KEEP = 200
+LAUNCH_LABEL = "com.claude-restore.autosave"
+PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_LABEL}.plist"
+
+# Flags that select a session; restore supplies its own --resume, so drop these.
+_SESSION_FLAGS_WITH_ARG = {"--resume", "-r", "--session-id"}
+_SESSION_FLAGS_BARE = {"--continue", "-c", "--fork-session"}
+
+# Session ids are UUIDs; anything else in a snapshot is refused rather than passed to claude.
+_UUID = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
+def _ps(pid: int, field: str) -> str | None:
+    try:
+        # Claude records procStart in UTC, so ask ps for UTC too.
+        out = subprocess.run(["ps", "-o", f"{field}=", "-p", str(pid)],
+                             capture_output=True, text=True, check=False,
+                             env={**os.environ, "TZ": "UTC"}).stdout.strip()
+    except OSError:
+        return None
+    return out or None
+
+
+def _norm_ws(s: str) -> str:
+    return " ".join(s.split())
+
+
+def strip_session_flags(argv: list[str]) -> list[str]:
+    """Return the launch flags minus any that pick a session (and the binary itself)."""
+    out: list[str] = []
+    i = 1  # skip argv[0]
+    while i < len(argv):
+        a = argv[i]
+        key = a.split("=", 1)[0]
+        if key in _SESSION_FLAGS_BARE:
+            i += 1
+            continue
+        if key in _SESSION_FLAGS_WITH_ARG:
+            # --resume may be bare (interactive picker) or followed by an id.
+            if "=" not in a and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def live_sessions(sessions_dir: Path = SESSIONS_DIR, check_pid: bool = True) -> list[dict]:
+    """Interactive Claude sessions whose process is still the one that wrote the file."""
+    found = []
+    for f in sorted(sessions_dir.glob("*.json")):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        sid, cwd, pid = d.get("sessionId"), d.get("cwd"), d.get("pid")
+        if not (sid and cwd and isinstance(pid, int)):
+            continue
+        if d.get("kind", "interactive") != "interactive":
+            continue
+        args: list[str] = []
+        if check_pid:
+            lstart = _ps(pid, "lstart")
+            if lstart is None:
+                continue  # dead
+            if d.get("procStart") and _norm_ws(lstart) != _norm_ws(d["procStart"]):
+                continue  # pid reused by another process
+            cmd = _ps(pid, "args") or ""
+            try:
+                args = strip_session_flags(shlex.split(cmd))
+            except ValueError:
+                args = []
+        found.append({
+            "sessionId": sid,
+            "cwd": cwd,
+            "name": d.get("name"),
+            "pid": pid,
+            "args": args,
+            "startedAt": d.get("startedAt"),
+        })
+    return found
+
+
+def save(quiet: bool = False) -> int:
+    sessions = live_sessions()
+    if not sessions:
+        # Never clobber a good snapshot with an empty one (e.g. right after reboot).
+        if not quiet:
+            print("No live Claude sessions found; existing snapshot left untouched.")
+        return 0
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    now = dt.datetime.now()
+    snap = {"savedAt": now.isoformat(timespec="seconds"), "sessions": sessions}
+    payload = json.dumps(snap, indent=2)
+    tmp = SNAPSHOT.with_suffix(".tmp")
+    tmp.write_text(payload)
+    os.replace(tmp, SNAPSHOT)
+    (HISTORY_DIR / f"{now.strftime('%Y%m%d-%H%M%S')}.json").write_text(payload)
+    hist = sorted(HISTORY_DIR.glob("*.json"))
+    for old in hist[:-HISTORY_KEEP]:
+        old.unlink(missing_ok=True)
+    if not quiet:
+        print(f"Saved {len(sessions)} session(s) to {SNAPSHOT}")
+        _print_table(sessions)
+    return 0
+
+
+def load_snapshot(path: Path | None) -> dict:
+    p = path or SNAPSHOT
+    if not p.exists():
+        sys.exit(f"No snapshot at {p}. Run `claude-restore save` first.")
+    return json.loads(p.read_text())
+
+
+def _print_table(sessions: list[dict]) -> None:
+    for s in sessions:
+        name = s.get("name") or ""
+        flags = (" " + " ".join(s["args"])) if s.get("args") else ""
+        print(f"  {name:<18} {s['sessionId']}  {s['cwd']}{flags}")
+
+
+def resume_command(s: dict) -> str:
+    parts = ["claude", *s.get("args", []), "--resume", s["sessionId"]]
+    return " ".join(shlex.quote(p) for p in parts)
+
+
+def shell_line(s: dict) -> str:
+    return f"cd {shlex.quote(s['cwd'])} && {resume_command(s)}"
+
+
+def open_in_ghostty(s: dict) -> None:
+    shell = os.environ.get("SHELL", "/bin/zsh")
+    # Run claude, then drop into a normal shell so the window survives /exit.
+    inner = f"{resume_command(s)}; exec {shlex.quote(shell)} -l"
+    subprocess.run([
+        "open", "-na", "Ghostty.app", "--args",
+        f"--working-directory={s['cwd']}",
+        "-e", shell, "-lic", inner,
+    ], check=True)
+
+
+def restore(snapshot: Path | None, dry_run: bool, print_only: bool) -> int:
+    snap = load_snapshot(snapshot)
+    running = {s["sessionId"] for s in live_sessions()}
+    todo, skipped = [], []
+    for s in snap["sessions"]:
+        if not _UUID.match(str(s.get("sessionId", ""))):
+            print(f"! invalid session id, skipping: {s.get('sessionId')!r}")
+        elif s["sessionId"] in running:
+            skipped.append(s)
+        elif not Path(s["cwd"]).is_dir():
+            print(f"! missing directory, skipping: {s['cwd']}")
+        else:
+            todo.append(s)
+    print(f"Snapshot from {snap['savedAt']}: {len(snap['sessions'])} session(s)")
+    for s in skipped:
+        print(f"  = already running: {s.get('name') or s['sessionId']}")
+    for s in todo:
+        if print_only:
+            print(shell_line(s))
+        elif dry_run:
+            print(f"  would open: {shell_line(s)}")
+        else:
+            print(f"  opening: {s.get('name') or ''} ({s['cwd']})")
+            open_in_ghostty(s)
+    return 0
+
+
+def cmd_list(snapshot: Path | None) -> int:
+    snap = load_snapshot(snapshot)
+    print(f"Snapshot from {snap['savedAt']}:")
+    _print_table(snap["sessions"])
+    hist = sorted(HISTORY_DIR.glob("*.json")) if HISTORY_DIR.exists() else []
+    if hist:
+        print(f"\n{len(hist)} older snapshot(s) in {HISTORY_DIR} (use --from PATH)")
+    return 0
+
+
+def install(interval: int) -> int:
+    # launchd jobs can't read ~/Desktop, ~/Documents etc. (TCC), so run a copy from STATE_DIR.
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    script = STATE_DIR / "claude-restore"
+    shutil.copy2(Path(__file__).resolve(), script)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LAUNCH_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/python3</string><string>{script}</string><string>save</string><string>--quiet</string></array>
+  <key>StartInterval</key><integer>{interval}</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>{STATE_DIR / 'autosave.err'}</string>
+</dict>
+</plist>
+""")
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(PLIST)], check=False, capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(PLIST)], check=True)
+    print(f"Autosave installed: every {interval}s -> {SNAPSHOT}")
+    return 0
+
+
+def uninstall() -> int:
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(PLIST)], check=False, capture_output=True)
+    PLIST.unlink(missing_ok=True)
+    print("Autosave removed.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="claude-restore", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("save", help="snapshot currently running sessions")
+    p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("restore", help="reopen snapshotted sessions in Ghostty")
+    p.add_argument("--dry-run", action="store_true", help="show what would open")
+    p.add_argument("--print", dest="print_only", action="store_true",
+                   help="print shell commands instead of opening windows")
+    p.add_argument("--from", dest="snapshot", type=Path, help="snapshot file to use")
+    p = sub.add_parser("list", help="show the saved snapshot")
+    p.add_argument("--from", dest="snapshot", type=Path)
+    p = sub.add_parser("install", help="autosave via launchd")
+    p.add_argument("--interval", type=int, default=300)
+    sub.add_parser("uninstall", help="remove the autosave agent")
+    a = ap.parse_args(argv)
+    if a.cmd == "save":
+        return save(a.quiet)
+    if a.cmd == "restore":
+        return restore(a.snapshot, a.dry_run, a.print_only)
+    if a.cmd == "list":
+        return cmd_list(a.snapshot)
+    if a.cmd == "install":
+        return install(a.interval)
+    return uninstall()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

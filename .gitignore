@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+# Tooling
+.ruff_cache/
+.pytest_cache/
+# Local working notes
+tasks/
+CLAUDE.md
+# Env / OS
+.env
+.DS_Store

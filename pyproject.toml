@@ -1,0 +1,10 @@
+# Not a package: claude-restore is a single stdlib-only script. This file only configures
+# the dev tools.
+
+[tool.ruff]
+# The script runs on macOS's bundled /usr/bin/python3, which is 3.9.
+target-version = "py39"
+extend-include = ["claude-restore"]
+
+[tool.pytest.ini_options]
+markers = ["regression: guards a previously fixed bug"]

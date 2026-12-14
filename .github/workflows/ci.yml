@@ -1,0 +1,32 @@
+name: ci
+
+# macOS only: the tool reads macOS `ps` output and drives launchd + Ghostty.
+# 3.9 is the floor because the script's shebang is macOS's bundled /usr/bin/python3.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Lint
+        run: uvx ruff check .
+      - name: Tests
+        run: uvx --python ${{ matrix.python }} --with pytest pytest -q

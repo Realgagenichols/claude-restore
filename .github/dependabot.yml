@@ -1,0 +1,10 @@
+version: 2
+
+# Actions are pinned to commit SHAs; Dependabot is the bump channel that keeps them current.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"
